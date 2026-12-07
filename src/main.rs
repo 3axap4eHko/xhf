@@ -2,8 +2,10 @@ mod app;
 mod cli;
 mod config;
 mod download;
+mod download_batch;
 mod error;
 mod hub;
+mod no_replace;
 mod patterns;
 mod text;
 

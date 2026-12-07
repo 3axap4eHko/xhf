@@ -89,7 +89,11 @@ xhf download Barding-Defense/Qwen3.8-27B-huihui-abliterated-NVFP4-NInfer \
   --jobs 5
 ```
 
-Interrupted downloads retain a hidden `.part` file and versioned `.meta` checkpoint beside the destination. Running the same command continues verified unfinished ranges. Missing, invalid, or stale metadata restarts the file from byte zero. Successful completion installs the destination and removes the sidecars.
+Interrupted downloads retain a hidden `.part` file and versioned `.meta` checkpoint beside the destination. Running the same command continues verified unfinished ranges. Missing, invalid, or stale metadata restarts the file from byte zero. Successful completion installs the destination and removes the partial file and checkpoint.
+
+If a batch stops after installing some files, retry the same selection at the same commit. The batch record lets xhf skip files whose identities still match and continue the unfinished downloads. xhf removes the record after the batch finishes.
+
+A hidden `.lock` file stays beside the destination so concurrent commands use the same lock. A command that encounters a held lock reports that the download is already in progress.
 
 Use `--force` to replace existing regular files and `--dry-run` to print selected repository paths without writing files.
 

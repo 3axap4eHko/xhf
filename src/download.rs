@@ -1,10 +1,10 @@
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{DownloadArgs, RepoType};
+use crate::download_batch::BatchRetry;
 use crate::error::{AppError, AppResult};
 use crate::hub::{HubClient, TreeEntry};
 use crate::patterns::PatternSet;
@@ -32,6 +33,7 @@ struct DownloadTask {
     partial_path: PathBuf,
     metadata_path: PathBuf,
     metadata_temporary_path: PathBuf,
+    lock_path: PathBuf,
     url: Url,
     expected_length: u64,
     repo: String,
@@ -116,20 +118,25 @@ pub fn execute(
         })
     })?;
     let tasks = prepare_tasks(client, args, &revision, &root, &files)?;
-    let recovered = inspect_recovered_downloads(&tasks)?;
-    preflight(&root, &tasks, &recovered, args.force)?;
     prepare_task_directories(&root, &tasks)?;
-    let transfers = prepare_transfers(&tasks, &recovered, args.jobs)?;
+    let _locks = tasks
+        .iter()
+        .map(acquire_download_lock)
+        .collect::<AppResult<Vec<_>>>()?;
+    let mut batch = load_batch_retry(&root, &tasks)?;
+    let recovered = inspect_recovered_downloads(&tasks, &batch)?;
+    preflight(&root, &tasks, &recovered, args.force)?;
+    let transfers = prepare_transfers(&tasks, &recovered, args.jobs, &mut batch)?;
     let mut progress = ProgressWriter::new(progress_output, interactive_progress, &tasks);
     progress.start_batch(tasks.len(), total_bytes, &root, args.jobs)?;
     let download_result = download_concurrently(
         client,
         &tasks,
         &transfers,
-        args.jobs,
+        args,
         output,
         &mut progress,
-        interactive_progress,
+        &mut batch,
     );
     merge_results(download_result, progress.finish_batch())
 }
@@ -140,6 +147,8 @@ struct ProgressWriter<'a> {
     disabled: bool,
     rendered_lines: usize,
     files: Vec<ProgressFile>,
+    queued: HashSet<usize>,
+    in_flight: BTreeMap<usize, usize>,
 }
 
 impl<'a> ProgressWriter<'a> {
@@ -153,9 +162,12 @@ impl<'a> ProgressWriter<'a> {
                 .iter()
                 .map(|task| ProgressFile {
                     path: escape_control(&task.remote_path).into_owned(),
-                    active: None,
+                    expected_length: task.expected_length,
+                    progress: None,
                 })
                 .collect(),
+            queued: HashSet::new(),
+            in_flight: BTreeMap::new(),
         }
     }
 
@@ -179,88 +191,108 @@ impl<'a> ProgressWriter<'a> {
         ))
     }
 
+    fn queue_work(&mut self, work: &[WorkItem]) -> AppResult<()> {
+        if self.interactive {
+            self.queued.extend(work.iter().map(|item| item.file_index));
+            self.render_active()?;
+        }
+        Ok(())
+    }
+
     fn started(
         &mut self,
         index: usize,
-        expected_length: u64,
         transferred: u64,
         started_at: Instant,
+        restarting: bool,
     ) -> AppResult<()> {
-        self.clear_active()?;
-        let file = self.progress_file_mut(index)?;
-        if file.active.is_some() {
-            return Err(AppError::message("download progress started twice"));
-        }
-        file.active = Some(ActiveProgress {
-            expected_length: Some(expected_length),
-            transferred,
-            session_start_transferred: transferred,
-            started_at,
-            state: if transferred == 0 {
-                TransferState::Downloading
+        let initial = {
+            let file = self.progress_file_mut(index)?;
+            let initial = restarting || file.progress.is_none();
+            if initial {
+                file.progress = Some(FileProgress::new(transferred, started_at));
+            }
+            initial
+        };
+        self.queued.remove(&index);
+        *self.in_flight.entry(index).or_default() += 1;
+        if initial && !self.interactive {
+            let state = if restarting {
+                "restarting without ranges"
             } else {
-                TransferState::Resuming
-            },
-        });
-        if self.interactive {
-            self.render_active()
-        } else if transferred == 0 {
-            self.write_file_line(index, "downloading")
-        } else {
-            self.write_file_line(index, "resuming")
+                self.file_progress_mut(index)?.state.as_str()
+            };
+            self.write_file_line(index, state)?;
         }
+        Ok(())
     }
 
-    fn restarted(&mut self, index: usize) -> AppResult<()> {
-        self.clear_active()?;
-        let active = self.active_progress_mut(index)?;
-        active.transferred = 0;
-        active.session_start_transferred = 0;
-        active.started_at = Instant::now();
-        active.state = TransferState::Downloading;
-        if self.interactive {
-            self.render_active()
+    fn ended(&mut self, index: usize, transferred: u64) -> AppResult<()> {
+        self.advanced(index, transferred)?;
+        let count = self
+            .in_flight
+            .get_mut(&index)
+            .ok_or_else(|| AppError::message("download transfer stopped before starting"))?;
+        if *count == 1 {
+            self.in_flight.remove(&index);
         } else {
-            self.write_file_line(index, "restarting without ranges")
+            *count -= 1;
         }
+        Ok(())
     }
 
     fn advanced(&mut self, index: usize, transferred: u64) -> AppResult<()> {
-        self.clear_active()?;
-        let active = self.active_progress_mut(index)?;
-        active.transferred = active.transferred.max(transferred);
-        active.state = TransferState::Downloading;
-        self.render_active()
+        let progress = self.file_progress_mut(index)?;
+        progress.transferred = progress.transferred.max(transferred);
+        if matches!(progress.state, TransferState::Resuming)
+            && progress.transferred > progress.session_start_transferred
+        {
+            progress.state = TransferState::Downloading;
+        }
+        Ok(())
+    }
+
+    fn finish_work(&mut self) -> AppResult<()> {
+        self.in_flight.clear();
+        self.queued.clear();
+        self.clear_active()
     }
 
     fn syncing(&mut self, index: usize, transferred: u64) -> AppResult<()> {
-        self.clear_active()?;
-        let active = self.active_progress_mut(index)?;
-        active.transferred = active.transferred.max(transferred);
-        active.state = TransferState::Syncing;
-        self.render_active()
+        let progress = self
+            .progress_file_mut(index)?
+            .progress
+            .get_or_insert_with(|| FileProgress::new(transferred, Instant::now()));
+        progress.transferred = transferred;
+        if self.interactive {
+            self.clear_active()?;
+            let line = self.format_file_line(index, "syncing")?;
+            self.rendered_lines = 1;
+            self.write(&line)?;
+        }
+        Ok(())
     }
 
     fn finished(&mut self, index: usize, transferred: u64) -> AppResult<()> {
-        self.complete(index, transferred, "downloaded")
+        self.file_progress_mut(index)?.transferred = transferred;
+        self.complete(index, "downloaded")
     }
 
     fn failed(&mut self, index: usize) -> AppResult<()> {
-        let transferred = self.active_progress_mut(index)?.transferred;
-        self.complete(index, transferred, "failed")
+        self.progress_file_mut(index)?
+            .progress
+            .get_or_insert_with(|| FileProgress::new(0, Instant::now()))
+            .state = TransferState::Failed;
+        self.complete(index, "failed")
     }
 
     fn finish_batch(&mut self) -> AppResult<()> {
         self.clear_active()
     }
 
-    fn complete(&mut self, index: usize, transferred: u64, state: &str) -> AppResult<()> {
+    fn complete(&mut self, index: usize, state: &str) -> AppResult<()> {
         self.clear_active()?;
-        self.active_progress_mut(index)?.transferred = transferred;
-        let line = self.format_file_line(index, state)?;
-        self.progress_file_mut(index)?.active = None;
-        self.write_line(&line)?;
-        self.render_active()
+        self.write_file_line(index, state)
     }
 
     fn progress_file_mut(&mut self, index: usize) -> AppResult<&mut ProgressFile> {
@@ -269,11 +301,11 @@ impl<'a> ProgressWriter<'a> {
             .ok_or_else(|| AppError::message("download progress index is out of range"))
     }
 
-    fn active_progress_mut(&mut self, index: usize) -> AppResult<&mut ActiveProgress> {
+    fn file_progress_mut(&mut self, index: usize) -> AppResult<&mut FileProgress> {
         self.progress_file_mut(index)?
-            .active
+            .progress
             .as_mut()
-            .ok_or_else(|| AppError::message("download progress is not active"))
+            .ok_or_else(|| AppError::message("download progress has not started"))
     }
 
     fn write_file_line(&mut self, index: usize, state: &str) -> AppResult<()> {
@@ -287,15 +319,15 @@ impl<'a> ProgressWriter<'a> {
             .get(index)
             .ok_or_else(|| AppError::message("download progress index is out of range"))?;
         let active = file
-            .active
+            .progress
             .as_ref()
-            .ok_or_else(|| AppError::message("download progress is not active"))?;
+            .ok_or_else(|| AppError::message("download progress has not started"))?;
         let transfer = format_transfer(
             active.transferred,
             active
                 .transferred
                 .saturating_sub(active.session_start_transferred),
-            active.expected_length,
+            Some(file.expected_length),
             active.started_at.elapsed(),
         );
         Ok(format!(
@@ -307,33 +339,31 @@ impl<'a> ProgressWriter<'a> {
     }
 
     fn render_active(&mut self) -> AppResult<()> {
-        if !self.interactive {
+        if !self.interactive || self.disabled {
             return Ok(());
         }
+        self.clear_active()?;
         let mut block = String::new();
         let mut rendered_lines = 0;
-        for (index, file) in self.files.iter().enumerate() {
-            let Some(active) = file.active.as_ref() else {
+        if !self.queued.is_empty() {
+            block.push_str(&format!("Queued files: {}", self.queued.len()));
+            rendered_lines += 1;
+        }
+        for &index in self.in_flight.keys() {
+            let Some(progress) = self
+                .files
+                .get(index)
+                .and_then(|file| file.progress.as_ref())
+            else {
                 continue;
             };
+            if matches!(progress.state, TransferState::Failed) {
+                continue;
+            }
             if rendered_lines > 0 {
                 block.push('\n');
             }
-            let state = active.state.as_str();
-            let transfer = format_transfer(
-                active.transferred,
-                active
-                    .transferred
-                    .saturating_sub(active.session_start_transferred),
-                active.expected_length,
-                active.started_at.elapsed(),
-            );
-            block.push_str(&format!(
-                "[{}/{}] {state} {} {transfer}",
-                index + 1,
-                self.files.len(),
-                file.path,
-            ));
+            block.push_str(&self.format_file_line(index, progress.state.as_str())?);
             rendered_lines += 1;
         }
         self.rendered_lines = rendered_lines;
@@ -380,22 +410,37 @@ impl<'a> ProgressWriter<'a> {
 
 struct ProgressFile {
     path: String,
-    active: Option<ActiveProgress>,
+    expected_length: u64,
+    progress: Option<FileProgress>,
 }
 
-struct ActiveProgress {
-    expected_length: Option<u64>,
+struct FileProgress {
     transferred: u64,
     session_start_transferred: u64,
     started_at: Instant,
     state: TransferState,
 }
 
+impl FileProgress {
+    fn new(transferred: u64, started_at: Instant) -> Self {
+        Self {
+            transferred,
+            session_start_transferred: transferred,
+            started_at,
+            state: if transferred == 0 {
+                TransferState::Downloading
+            } else {
+                TransferState::Resuming
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TransferState {
     Downloading,
     Resuming,
-    Syncing,
+    Failed,
 }
 
 impl TransferState {
@@ -403,14 +448,30 @@ impl TransferState {
         match self {
             Self::Downloading => "downloading",
             Self::Resuming => "resuming",
-            Self::Syncing => "syncing",
+            Self::Failed => "failed",
         }
     }
 }
 
 enum DownloadEvent {
-    Advanced { index: usize, transferred: u64 },
-    Failed { index: usize, error: AppError },
+    Started {
+        index: usize,
+        transferred: u64,
+        started_at: Instant,
+        restarting: bool,
+    },
+    Advanced {
+        index: usize,
+        transferred: u64,
+    },
+    Ended {
+        index: usize,
+        transferred: u64,
+    },
+    Failed {
+        index: usize,
+        error: AppError,
+    },
 }
 
 struct TransferProgress<'a> {
@@ -538,7 +599,7 @@ fn prepare_tasks(
     files: &[&TreeEntry],
 ) -> AppResult<Vec<DownloadTask>> {
     let mut tasks = Vec::with_capacity(files.len());
-    let mut sidecar_paths = HashSet::with_capacity(files.len().saturating_mul(3));
+    let mut sidecar_paths = HashSet::with_capacity(files.len().saturating_mul(4));
     let repo = args.repo.to_string();
     for (index, entry) in files.iter().enumerate() {
         let relative = repository_path(&entry.path)?;
@@ -552,7 +613,13 @@ fn prepare_tasks(
         let url = client.file_url(&args.repo, args.repo_type, revision, &entry.path)?;
         let (partial_path, metadata_path, metadata_temporary_path) =
             sidecar_paths_for(parent, args.repo_type, &repo, &entry.path);
-        for path in [&partial_path, &metadata_path, &metadata_temporary_path] {
+        let lock_path = metadata_path.with_extension("lock");
+        for path in [
+            &partial_path,
+            &metadata_path,
+            &metadata_temporary_path,
+            &lock_path,
+        ] {
             if !sidecar_paths.insert(path.clone()) {
                 return Err(AppError::message(format!(
                     "selected files produce the same download sidecar path: {}",
@@ -567,6 +634,7 @@ fn prepare_tasks(
             partial_path,
             metadata_path,
             metadata_temporary_path,
+            lock_path,
             url,
             expected_length: entry.size,
             repo: repo.clone(),
@@ -617,6 +685,7 @@ fn validate_task_paths(tasks: &[DownloadTask], sidecar_paths: &HashSet<PathBuf>)
             &task.partial_path,
             &task.metadata_path,
             &task.metadata_temporary_path,
+            &task.lock_path,
         ] {
             if let Some(path) = sidecar
                 .ancestors()
@@ -664,6 +733,22 @@ fn stable_hash(value: &[u8]) -> u64 {
     })
 }
 
+fn load_batch_retry(root: &Path, tasks: &[DownloadTask]) -> AppResult<BatchRetry> {
+    let first = tasks
+        .first()
+        .ok_or_else(|| AppError::message("cannot prepare an empty download batch"))?;
+    let paths: Vec<&str> = tasks.iter().map(|task| task.remote_path.as_str()).collect();
+    let header = BatchRetry::header(&first.repo, first.repo_type, &first.commit, &paths)?;
+    let path = root.join(format!(".xhf-batch-{:016x}.meta", stable_hash(&header)));
+    if tasks.iter().any(|task| task.destination.starts_with(&path)) {
+        return Err(AppError::message(format!(
+            "batch retry record conflicts with a selected repository file: {}",
+            path.display()
+        )));
+    }
+    BatchRetry::load(path, header, tasks.len())
+}
+
 enum MetadataRead {
     Missing,
     Invalid,
@@ -708,6 +793,10 @@ fn read_metadata(path: &Path) -> AppResult<MetadataRead> {
 }
 
 fn regular_file_length(path: &Path, description: &str) -> AppResult<Option<u64>> {
+    regular_file_metadata(path, description).map(|metadata| metadata.map(|metadata| metadata.len()))
+}
+
+fn regular_file_metadata(path: &Path, description: &str) -> AppResult<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(AppError::message(format!(
             "{description} cannot be a symbolic link: {}",
@@ -717,10 +806,41 @@ fn regular_file_length(path: &Path, description: &str) -> AppResult<Option<u64>>
             "{description} is not a regular file: {}",
             path.display()
         ))),
-        Ok(metadata) => Ok(Some(metadata.len())),
+        Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(AppError::io(
             format!("could not inspect {description} {}", path.display()),
+            error,
+        )),
+    }
+}
+
+fn acquire_download_lock(task: &DownloadTask) -> AppResult<File> {
+    regular_file_length(&task.lock_path, "download lock")?;
+    // Keep the lock file in place so every process locks the same file.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&task.lock_path)
+        .map_err(|error| {
+            AppError::io(
+                format!("could not open download lock {}", task.lock_path.display()),
+                error,
+            )
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(AppError::message(format!(
+            "download already in progress: {}",
+            task.destination.display()
+        ))),
+        Err(TryLockError::Error(error)) => Err(AppError::io(
+            format!(
+                "could not acquire download lock {}",
+                task.lock_path.display()
+            ),
             error,
         )),
     }
@@ -778,27 +898,66 @@ fn inspect_recovered_destination(task: &DownloadTask) -> AppResult<bool> {
     if !metadata_matches(task, &metadata) || !metadata_is_complete(&metadata) {
         return Ok(false);
     }
-    if regular_file_length(&task.partial_path, "partial download")?.is_some() {
+    let partial = regular_file_metadata(&task.partial_path, "partial download")?;
+    let Some(destination) = regular_file_metadata(&task.destination, "download target")? else {
+        return Ok(false);
+    };
+    if let Some(partial) = partial.as_ref()
+        && !same_file(partial, &destination)
+    {
         return Ok(false);
     }
-    Ok(regular_file_length(&task.destination, "download target")?
-        .is_some_and(|length| length == task.expected_length))
+    Ok(destination.len() == task.expected_length)
 }
 
-fn inspect_recovered_downloads(tasks: &[DownloadTask]) -> AppResult<Vec<bool>> {
-    tasks.iter().map(inspect_recovered_destination).collect()
+#[cfg(unix)]
+fn same_file(partial: &fs::Metadata, destination: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    partial.ino() != 0 && partial.ino() == destination.ino() && partial.dev() == destination.dev()
+}
+
+#[cfg(not(unix))]
+fn same_file(_partial: &fs::Metadata, _destination: &fs::Metadata) -> bool {
+    false
+}
+
+fn inspect_recovered_downloads(tasks: &[DownloadTask], batch: &BatchRetry) -> AppResult<Vec<bool>> {
+    tasks
+        .iter()
+        .map(|task| match batch.verify(task.index, &task.destination)? {
+            Some(verified) => Ok(verified),
+            None => inspect_recovered_destination(task),
+        })
+        .collect()
 }
 
 fn prepare_transfers(
     tasks: &[DownloadTask],
     recovered: &[bool],
     jobs: usize,
+    batch: &mut BatchRetry,
 ) -> AppResult<Vec<Option<FileTransfer>>> {
     let mut transfers = Vec::with_capacity(tasks.len());
     for (task, recovered) in tasks.iter().zip(recovered.iter().copied()) {
         if recovered {
-            remove_sidecar_file(&task.metadata_path, "resume metadata")?;
-            remove_sidecar_file(&task.metadata_temporary_path, "temporary resume metadata")?;
+            if inspect_recovered_destination(task)? {
+                if !batch.has_receipt(task.index) {
+                    let file = File::open(&task.destination).map_err(|error| {
+                        AppError::io(
+                            format!(
+                                "could not open recovered download {}",
+                                task.destination.display()
+                            ),
+                            error,
+                        )
+                    })?;
+                    batch.remember(task.index, &task.destination, &file)?;
+                }
+                remove_sidecar_file(&task.partial_path, "partial download")?;
+                remove_sidecar_file(&task.metadata_path, "resume metadata")?;
+                remove_sidecar_file(&task.metadata_temporary_path, "temporary resume metadata")?;
+            }
             transfers.push(None);
         } else {
             transfers.push(Some(prepare_transfer(task, jobs)?));
@@ -1110,22 +1269,10 @@ fn cleanup_metadata_write(task: &DownloadTask, original: AppError) -> AppError {
     }
 }
 
-#[cfg(unix)]
 fn replace_metadata_file(source: &Path, destination: &Path) -> AppResult<()> {
-    fs::rename(source, destination).map_err(|error| {
-        AppError::io(
-            format!(
-                "could not replace resume metadata {}",
-                destination.display()
-            ),
-            error,
-        )
-    })
-}
+    #[cfg(not(unix))]
+    regular_file_length(destination, "resume metadata")?;
 
-#[cfg(not(unix))]
-fn replace_metadata_file(source: &Path, destination: &Path) -> AppResult<()> {
-    remove_sidecar_file(destination, "resume metadata")?;
     fs::rename(source, destination).map_err(|error| {
         AppError::io(
             format!(
@@ -1141,10 +1288,10 @@ fn download_concurrently(
     client: &HubClient,
     tasks: &[DownloadTask],
     transfers: &[Option<FileTransfer>],
-    jobs: usize,
+    args: &DownloadArgs,
     output: &mut dyn Write,
     progress: &mut ProgressWriter<'_>,
-    report_periodically: bool,
+    batch: &mut BatchRetry,
 ) -> AppResult<()> {
     if tasks.len() != transfers.len() {
         return Err(AppError::message("download state length mismatch"));
@@ -1152,41 +1299,22 @@ fn download_concurrently(
     let mut completed = transfers.iter().map(Option::is_none).collect::<Vec<_>>();
     let mut failed = vec![false; tasks.len()];
     let mut first_error = None;
+    let report_periodically = progress.interactive;
 
-    for (task, transfer) in tasks.iter().zip(transfers) {
-        let Some(transfer) = transfer.as_ref() else {
-            continue;
-        };
-        let transferred = transfer.transferred.load(Ordering::Acquire);
-        if let Err(error) = progress.started(
-            task.index,
-            task.expected_length,
-            transferred,
-            Instant::now(),
-        ) {
-            record_error(&mut first_error, error);
-            break;
-        }
-    }
-
-    if first_error.is_none() {
-        match collect_range_work(transfers) {
-            Ok(work) => {
-                if let Err(error) = run_work_phase(
-                    client,
-                    tasks,
-                    transfers,
-                    &work,
-                    jobs,
-                    progress,
-                    report_periodically,
-                    &mut failed,
-                ) {
-                    record_error(&mut first_error, error);
-                }
-            }
-            Err(error) => record_error(&mut first_error, error),
-        }
+    let range_result = collect_range_work(transfers).and_then(|work| {
+        run_work_phase(
+            client,
+            tasks,
+            transfers,
+            &work,
+            args.jobs,
+            progress,
+            report_periodically,
+            &mut failed,
+        )
+    });
+    if let Err(error) = range_result {
+        record_error(&mut first_error, error);
     }
 
     if first_error.is_none() {
@@ -1196,9 +1324,7 @@ fn download_concurrently(
                 continue;
             };
             if transfer.fallback.swap(false, Ordering::AcqRel) {
-                match reset_for_full_download(task, transfer)
-                    .and_then(|()| progress.restarted(task.index))
-                {
+                match reset_for_full_download(task, transfer) {
                     Ok(()) => full_work.push(WorkItem {
                         file_index: task.index,
                         kind: WorkKind::Full,
@@ -1216,7 +1342,7 @@ fn download_concurrently(
                 tasks,
                 transfers,
                 &full_work,
-                jobs,
+                args.jobs,
                 progress,
                 report_periodically,
                 &mut failed,
@@ -1234,7 +1360,7 @@ fn download_concurrently(
             continue;
         }
         match transfer_is_complete(transfer) {
-            Ok(true) => match finalize_download(task, transfer, progress) {
+            Ok(true) => match finalize_download(task, transfer, args.force, progress, batch) {
                 Ok(()) => match completed.get_mut(task.index) {
                     Some(completed) => *completed = true,
                     None => record_error(
@@ -1263,6 +1389,11 @@ fn download_concurrently(
         }
     }
 
+    if completed.iter().all(|done| *done)
+        && let Err(error) = batch.finish()
+    {
+        record_error(&mut first_error, error);
+    }
     for (task, completed) in tasks.iter().zip(completed.iter().copied()) {
         if !completed {
             continue;
@@ -1325,6 +1456,7 @@ fn run_work_phase(
     if work.is_empty() {
         return Ok(());
     }
+    progress.queue_work(work)?;
     let worker_count = jobs.min(work.len());
     let next_work = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -1355,6 +1487,7 @@ fn run_work_phase(
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
                     stop.store(true, Ordering::Release);
+                    progress.queued.clear();
                     record_error(
                         &mut first_error,
                         AppError::io("could not start download worker", error),
@@ -1365,7 +1498,23 @@ fn run_work_phase(
         }
         drop(sender);
 
-        for event in receiver {
+        let mut redraw_at = Instant::now() + PROGRESS_INTERVAL;
+        loop {
+            let event = if progress.interactive && !progress.disabled {
+                let now = Instant::now();
+                if now >= redraw_at {
+                    handle_progress_result(progress.render_active(), &mut first_error, &stop);
+                    redraw_at = Instant::now() + PROGRESS_INTERVAL;
+                }
+                match receiver.recv_timeout(redraw_at.saturating_duration_since(Instant::now())) {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                let Ok(event) = receiver.recv() else { break };
+                event
+            };
             handle_download_event(event, progress, failed, &mut first_error, &stop);
         }
 
@@ -1387,10 +1536,11 @@ fn run_work_phase(
         }
     });
 
-    match first_error {
+    let result = match first_error {
         Some(error) => Err(error),
         None => Ok(()),
-    }
+    };
+    merge_results(result, progress.finish_work())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1441,13 +1591,32 @@ fn perform_work(
         .get(item.file_index)
         .and_then(Option::as_ref)
         .ok_or_else(|| AppError::message("download work has no transfer state"))?;
+    send_event(
+        sender,
+        DownloadEvent::Started {
+            index: item.file_index,
+            transferred: transfer.transferred.load(Ordering::Acquire),
+            started_at: Instant::now(),
+            restarting: matches!(item.kind, WorkKind::Full),
+        },
+    )?;
     let mut progress = TransferProgress::new(sender, item.file_index, report_periodically);
-    match item.kind {
+    let result = match item.kind {
         WorkKind::Range(range_index) => {
             download_range(client, task, transfer, range_index, &mut progress)
         }
         WorkKind::Full => download_full(client, task, transfer, &mut progress),
-    }
+    };
+    merge_results(
+        result,
+        send_event(
+            sender,
+            DownloadEvent::Ended {
+                index: item.file_index,
+                transferred: transfer.transferred.load(Ordering::Acquire),
+            },
+        ),
+    )
 }
 
 fn handle_download_event(
@@ -1458,26 +1627,28 @@ fn handle_download_event(
     stop: &AtomicBool,
 ) {
     match event {
+        DownloadEvent::Started {
+            index,
+            transferred,
+            started_at,
+            restarting,
+        } => {
+            handle_progress_result(
+                progress.started(index, transferred, started_at, restarting),
+                first_error,
+                stop,
+            );
+        }
         DownloadEvent::Advanced { index, transferred } => {
             handle_progress_result(progress.advanced(index, transferred), first_error, stop)
         }
+        DownloadEvent::Ended { index, transferred } => {
+            handle_progress_result(progress.ended(index, transferred), first_error, stop);
+        }
         DownloadEvent::Failed { index, error } => {
             stop.store(true, Ordering::Release);
-            if let Some(failed) = failed.get_mut(index) {
-                *failed = true;
-            } else {
-                record_error(
-                    first_error,
-                    AppError::message("download failure index is out of range"),
-                );
-            }
-            let error = match progress.failed(index) {
-                Ok(()) => error,
-                Err(progress_error) => {
-                    AppError::message(format!("{error}; additionally {progress_error}"))
-                }
-            };
-            record_error(first_error, error);
+            progress.queued.clear();
+            mark_failed(index, failed, progress, error, first_error);
         }
     }
 }
@@ -1490,6 +1661,10 @@ fn mark_failed(
     first_error: &mut Option<AppError>,
 ) {
     if let Some(failed) = failed.get_mut(index) {
+        if *failed {
+            record_error(first_error, error);
+            return;
+        }
         *failed = true;
     } else {
         record_error(
@@ -1592,10 +1767,7 @@ fn preflight(
                 )));
             }
             Ok(_) if !force && !recovered => {
-                return Err(AppError::message(format!(
-                    "download target already exists; use --force to replace it: {}",
-                    task.destination.display()
-                )));
+                return Err(download_target_exists(&task.destination));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1611,6 +1783,13 @@ fn preflight(
         }
     }
     Ok(())
+}
+
+fn download_target_exists(destination: &Path) -> AppError {
+    AppError::message(format!(
+        "download target already exists; use --force to replace it: {}",
+        destination.display()
+    ))
 }
 
 fn repository_path(path: &str) -> AppResult<PathBuf> {
@@ -1679,33 +1858,35 @@ fn ensure_directories(root: &Path, parent: &Path) -> AppResult<()> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AppError::message(format!(
-                    "refusing to traverse symbolic link {}",
-                    current.display()
-                )));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(AppError::message(format!(
-                    "download parent is not a directory: {}",
-                    current.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)
-                .map_err(|error| {
-                    AppError::io(
-                        format!("could not create download directory {}", current.display()),
-                        error,
-                    )
-                })?,
-            Err(error) => {
-                return Err(AppError::io(
-                    format!("could not inspect download directory {}", current.display()),
+        let metadata = fs::symlink_metadata(&current)
+            .or_else(|error| {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                fs::symlink_metadata(&current)
+            })
+            .map_err(|error| {
+                AppError::io(
+                    format!("could not prepare download directory {}", current.display()),
                     error,
-                ));
-            }
+                )
+            })?;
+        if metadata.file_type().is_symlink() {
+            return Err(AppError::message(format!(
+                "refusing to traverse symbolic link {}",
+                current.display()
+            )));
+        }
+        if !metadata.is_dir() {
+            return Err(AppError::message(format!(
+                "download parent is not a directory: {}",
+                current.display()
+            )));
         }
     }
     Ok(())
@@ -1758,12 +1939,11 @@ fn download_range(
     )?;
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {
-            let response_etag = validate_range_response(
+            validate_range_response(
                 &response,
                 start,
                 end,
                 task.expected_length,
-                etag.as_deref(),
                 &task.remote_path,
             )?;
             write_response_range(
@@ -1773,7 +1953,6 @@ fn download_range(
                 range_index,
                 start,
                 end,
-                response_etag.as_deref(),
                 Some(progress),
                 true,
             )
@@ -1814,7 +1993,6 @@ fn download_full(
             task.remote_path, task.expected_length
         )));
     }
-    let response_etag = response_etag(&response, &task.remote_path)?;
     write_response_range(
         &mut response,
         task,
@@ -1822,7 +2000,6 @@ fn download_full(
         0,
         0,
         task.expected_length - 1,
-        response_etag.as_deref(),
         Some(progress),
         false,
     )
@@ -1836,10 +2013,22 @@ fn write_response_range(
     range_index: usize,
     start: u64,
     end: u64,
-    response_etag: Option<&str>,
     mut progress: Option<&mut TransferProgress<'_>>,
     observe_fallback: bool,
 ) -> AppResult<()> {
+    if let Some(etag) = response_etag(response, &task.remote_path)? {
+        let mut metadata = lock_metadata(transfer)?;
+        match metadata.etag.as_deref() {
+            Some(expected) if expected != etag => {
+                return Err(AppError::message(format!(
+                    "download validator changed while receiving {:?}",
+                    task.remote_path
+                )));
+            }
+            Some(_) => {}
+            None => metadata.etag = Some(etag),
+        }
+    }
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1870,15 +2059,7 @@ fn write_response_range(
     let mut checkpointed = start;
     while next < after_end {
         if observe_fallback && transfer.fallback.load(Ordering::Acquire) {
-            return checkpoint_before_return(
-                &file,
-                task,
-                transfer,
-                range_index,
-                next,
-                response_etag,
-                Ok(()),
-            );
+            return checkpoint_before_return(&file, task, transfer, range_index, next, Ok(()));
         }
         let remaining = after_end - next;
         let read_limit = usize::try_from(remaining.min(COPY_BUFFER_SIZE as u64))
@@ -1896,7 +2077,6 @@ fn write_response_range(
                     transfer,
                     range_index,
                     next,
-                    response_etag,
                     Err(original),
                 );
             }
@@ -1912,7 +2092,6 @@ fn write_response_range(
                 transfer,
                 range_index,
                 next,
-                response_etag,
                 Err(original),
             );
         }
@@ -1927,7 +2106,6 @@ fn write_response_range(
                 transfer,
                 range_index,
                 next,
-                response_etag,
                 Err(original),
             );
         }
@@ -1943,25 +2121,17 @@ fn write_response_range(
         if let Some(progress) = progress.as_deref_mut()
             && let Err(error) = progress.advance(transferred)
         {
-            return checkpoint_before_return(
-                &file,
-                task,
-                transfer,
-                range_index,
-                next,
-                response_etag,
-                Err(error),
-            );
+            return checkpoint_before_return(&file, task, transfer, range_index, next, Err(error));
         }
         if next < after_end && next - checkpointed >= CHECKPOINT_BYTES {
-            checkpoint_range(&file, task, transfer, range_index, next, response_etag)?;
+            checkpoint_range(&file, task, transfer, range_index, next)?;
             checkpointed = next;
         }
     }
 
     let mut extra = [0_u8; 1];
     match response.read(&mut extra) {
-        Ok(0) => checkpoint_range(&file, task, transfer, range_index, next, response_etag),
+        Ok(0) => checkpoint_range(&file, task, transfer, range_index, next),
         Ok(_) => {
             let original = AppError::message(format!(
                 "downloaded range for {:?} exceeded requested end byte {end}",
@@ -1973,7 +2143,6 @@ fn write_response_range(
                 transfer,
                 range_index,
                 checkpointed,
-                response_etag,
                 Err(original),
             )
         }
@@ -1988,7 +2157,6 @@ fn write_response_range(
                 transfer,
                 range_index,
                 checkpointed,
-                response_etag,
                 Err(original),
             )
         }
@@ -2001,10 +2169,9 @@ fn checkpoint_before_return(
     transfer: &FileTransfer,
     range_index: usize,
     next: u64,
-    response_etag: Option<&str>,
     result: AppResult<()>,
 ) -> AppResult<()> {
-    let checkpoint = checkpoint_range(file, task, transfer, range_index, next, response_etag);
+    let checkpoint = checkpoint_range(file, task, transfer, range_index, next);
     merge_results(result, checkpoint)
 }
 
@@ -2014,7 +2181,6 @@ fn checkpoint_range(
     transfer: &FileTransfer,
     range_index: usize,
     next: u64,
-    response_etag: Option<&str>,
 ) -> AppResult<()> {
     file.sync_data().map_err(|error| {
         AppError::io(
@@ -2041,16 +2207,6 @@ fn checkpoint_range(
         )));
     }
     range.next = next;
-    match (metadata.etag.as_deref(), response_etag) {
-        (Some(expected), Some(received)) if expected != received => {
-            return Err(AppError::message(format!(
-                "download validator changed while receiving {:?}",
-                task.remote_path
-            )));
-        }
-        (None, Some(received)) => metadata.etag = Some(received.to_owned()),
-        _ => {}
-    }
     write_metadata_atomic(task, &metadata)
 }
 
@@ -2059,9 +2215,8 @@ fn validate_range_response(
     expected_start: u64,
     expected_end: u64,
     expected_size: u64,
-    expected_etag: Option<&str>,
     remote_path: &str,
-) -> AppResult<Option<String>> {
+) -> AppResult<()> {
     let mut values = response.headers().get_all(CONTENT_RANGE).iter();
     let value = values.next().ok_or_else(|| {
         AppError::message(format!(
@@ -2095,15 +2250,7 @@ fn validate_range_response(
             "range response for {remote_path:?} has length {length}; expected {expected_length}"
         )));
     }
-    let etag = response_etag(response, remote_path)?;
-    if let (Some(expected), Some(received)) = (expected_etag, etag.as_deref())
-        && expected != received
-    {
-        return Err(AppError::message(format!(
-            "download validator changed while receiving {remote_path:?}"
-        )));
-    }
-    Ok(etag)
+    Ok(())
 }
 
 fn parse_content_range(value: &str) -> AppResult<(u64, u64, u64)> {
@@ -2171,7 +2318,9 @@ fn transfer_is_complete(transfer: &FileTransfer) -> AppResult<bool> {
 fn finalize_download(
     task: &DownloadTask,
     transfer: &FileTransfer,
+    force: bool,
     progress: &mut ProgressWriter<'_>,
+    batch: &mut BatchRetry,
 ) -> AppResult<()> {
     {
         let metadata = lock_metadata(transfer)?;
@@ -2227,34 +2376,31 @@ fn finalize_download(
             error,
         )
     })?;
+    // A crash after publication can leave the journal as the only evidence of identity.
+    batch.remember(task.index, &task.partial_path, &partial)?;
     drop(partial);
-    replace_file(&task.partial_path, &task.destination)?;
+    if force {
+        replace_file(&task.partial_path, &task.destination)?;
+    } else {
+        crate::no_replace::rename(&task.partial_path, &task.destination).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                download_target_exists(&task.destination)
+            } else {
+                AppError::io(
+                    format!(
+                        "could not install download at {}",
+                        task.destination.display()
+                    ),
+                    error,
+                )
+            }
+        })?;
+    }
     remove_sidecar_file(&task.metadata_path, "resume metadata")?;
     progress.finished(task.index, transferred)
 }
 
-#[cfg(unix)]
 fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
-    fs::rename(source, destination).map_err(|error| {
-        AppError::io(
-            format!("could not install download at {}", destination.display()),
-            error,
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
-    match fs::remove_file(destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(AppError::io(
-                format!("could not replace download at {}", destination.display()),
-                error,
-            ));
-        }
-    }
     fs::rename(source, destination).map_err(|error| {
         AppError::io(
             format!("could not install download at {}", destination.display()),
@@ -2277,11 +2423,12 @@ mod tests {
     use reqwest::Url;
 
     use super::{
-        DownloadTask, ProgressWriter, ResumeMetadataV1, execute, format_bytes, format_duration,
-        format_transfer, inspect_recovered_downloads, lock_metadata, parse_content_range,
-        partition_ranges, preflight, prepare_root, prepare_tasks, prepare_transfer,
-        prepare_transfers, repartition_unfinished_ranges, repository_path, sidecar_paths_for,
-        stable_hash, transferred_bytes, validate_parent_chain, write_metadata_atomic,
+        DownloadTask, ProgressWriter, ResumeMetadataV1, acquire_download_lock, execute,
+        format_bytes, format_duration, format_transfer, inspect_recovered_downloads,
+        load_batch_retry, lock_metadata, parse_content_range, partition_ranges, preflight,
+        prepare_root, prepare_tasks, prepare_transfer, prepare_transfers,
+        repartition_unfinished_ranges, repository_path, sidecar_paths_for, stable_hash,
+        transferred_bytes, validate_parent_chain, write_metadata_atomic,
     };
     use crate::cli::{DownloadArgs, RepoType};
     use crate::hub::{HubClient, TreeEntry};
@@ -2304,6 +2451,7 @@ mod tests {
         let destination = directory.join("weights.bin");
         let (partial_path, metadata_path, metadata_temporary_path) =
             sidecar_paths_for(directory, RepoType::Model, "owner/repo", "weights.bin");
+        let lock_path = metadata_path.with_extension("lock");
         DownloadTask {
             index: 0,
             remote_path: "weights.bin".to_owned(),
@@ -2311,6 +2459,7 @@ mod tests {
             partial_path,
             metadata_path,
             metadata_temporary_path,
+            lock_path,
             url,
             expected_length,
             repo: "owner/repo".to_owned(),
@@ -2320,7 +2469,17 @@ mod tests {
         }
     }
 
-    fn start_download_server() -> (String, Arc<AtomicBool>, Arc<AtomicUsize>, JoinHandle<()>) {
+    type DownloadServer = (String, Arc<AtomicBool>, Arc<AtomicUsize>, JoinHandle<()>);
+
+    fn start_download_server() -> DownloadServer {
+        start_download_server_with_files(|stream, _| {
+            write_response(stream, "application/octet-stream", b"data");
+        })
+    }
+
+    fn start_download_server_with_files(
+        serve_file: impl Fn(&mut TcpStream, &str) + Send + Sync + 'static,
+    ) -> DownloadServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -2331,6 +2490,7 @@ mod tests {
         let server_stop = Arc::clone(&stop);
         let server_active = Arc::clone(&active);
         let server_maximum_active = Arc::clone(&maximum_active);
+        let serve_file = Arc::new(serve_file);
         let handle = thread::spawn(move || {
             let mut connections = Vec::new();
             while !server_stop.load(Ordering::Acquire) {
@@ -2340,8 +2500,15 @@ mod tests {
                         let active = Arc::clone(&server_active);
                         let maximum_active = Arc::clone(&server_maximum_active);
                         let resolved = Arc::clone(&resolved);
+                        let serve_file = Arc::clone(&serve_file);
                         connections.push(thread::spawn(move || {
-                            serve_download_request(stream, active, maximum_active, resolved);
+                            serve_download_request(
+                                stream,
+                                active,
+                                maximum_active,
+                                resolved,
+                                &*serve_file,
+                            );
                         }));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2362,6 +2529,7 @@ mod tests {
         active: Arc<AtomicUsize>,
         maximum_active: Arc<AtomicUsize>,
         resolved: Arc<AtomicBool>,
+        serve_file: &impl Fn(&mut TcpStream, &str),
     ) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut request_line = String::new();
@@ -2412,7 +2580,7 @@ mod tests {
             let active_count = active.fetch_add(1, Ordering::AcqRel) + 1;
             maximum_active.fetch_max(active_count, Ordering::AcqRel);
             thread::sleep(Duration::from_millis(100));
-            write_response(&mut stream, "application/octet-stream", b"data");
+            serve_file(&mut stream, path);
             active.fetch_sub(1, Ordering::AcqRel);
             return;
         }
@@ -2794,8 +2962,9 @@ mod tests {
         {
             let mut progress = ProgressWriter::new(&mut progress_output, false, &tasks);
             progress.start_batch(1, 4, &directory, 1).unwrap();
-            progress.started(0, 4, 0, Instant::now()).unwrap();
+            progress.started(0, 0, Instant::now(), false).unwrap();
             progress.advanced(0, 4).unwrap();
+            progress.ended(0, 4).unwrap();
             progress.syncing(0, 4).unwrap();
             progress.finished(0, 4).unwrap();
             progress.finish_batch().unwrap();
@@ -2806,6 +2975,69 @@ mod tests {
         assert!(progress_output.contains("with up to 1 simultaneous transfer"));
         assert!(progress_output.contains("[1/1] downloading weights.bin"));
         assert!(progress_output.contains("[1/1] downloaded weights.bin"));
+    }
+
+    #[test]
+    fn interactive_progress_redraws_only_running_files() {
+        for file_count in [1_000, 2_000] {
+            let root = Path::new("./downloads");
+            let tasks: Vec<_> = (0..file_count)
+                .map(|index| {
+                    let mut task = local_task(root, 4);
+                    task.index = index;
+                    task.remote_path = format!("file-{index}.bin");
+                    task
+                })
+                .collect();
+            let mut work: Vec<_> = (0..file_count)
+                .map(|file_index| super::WorkItem {
+                    file_index,
+                    kind: super::WorkKind::Range(0),
+                })
+                .collect();
+            work.push(super::WorkItem {
+                file_index: 0,
+                kind: super::WorkKind::Range(1),
+            });
+            let mut output = Vec::new();
+            {
+                let mut progress = ProgressWriter::new(&mut output, true, &tasks);
+                progress
+                    .start_batch(file_count, 4 * file_count as u64, root, 3)
+                    .unwrap();
+                progress.queue_work(&work).unwrap();
+                assert_eq!(progress.rendered_lines, 1);
+
+                progress.started(0, 0, Instant::now(), false).unwrap();
+                progress.started(0, 0, Instant::now(), false).unwrap();
+                progress.started(1, 0, Instant::now(), false).unwrap();
+                assert_eq!(progress.rendered_lines, 1);
+                progress.render_active().unwrap();
+                assert_eq!(progress.rendered_lines, 3);
+
+                progress.ended(0, 2).unwrap();
+                progress.render_active().unwrap();
+                assert_eq!(progress.rendered_lines, 3);
+                progress.ended(0, 4).unwrap();
+                progress.render_active().unwrap();
+                assert_eq!(progress.rendered_lines, 2);
+                progress.ended(1, 4).unwrap();
+                progress.finish_work().unwrap();
+                assert_eq!(progress.rendered_lines, 0);
+            }
+            let output = String::from_utf8(output).unwrap();
+            let (startup, active) = output.split_once("\r\x1b[2K").unwrap();
+            println!(
+                "Interactive startup for {file_count} files wrote {} bytes",
+                startup.len()
+            );
+            assert!(startup.ends_with(&format!("Queued files: {file_count}")));
+            assert!(startup.len() < 256);
+            assert!(active.contains(&format!("Queued files: {}", file_count - 2)));
+            assert!(active.contains("downloading file-0.bin"));
+            assert!(active.contains("downloading file-1.bin"));
+            assert!(!active.contains("file-2.bin"));
+        }
     }
 
     #[test]
@@ -2874,7 +3106,39 @@ mod tests {
 
     #[test]
     fn completed_metadata_recovers_a_post_rename_crash() {
-        let root = test_directory("post-rename-recovery");
+        check_published_download_recovery(false);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_download_and_checkpoint() {
+        let root = test_directory("failed-download-replacement");
+        prepare_root(&root).unwrap();
+        let task = local_task(&root, 4);
+        fs::write(&task.destination, b"file").unwrap();
+        fs::write(&task.metadata_path, b"checkpoint").unwrap();
+
+        assert!(super::replace_file(&task.partial_path, &task.destination).is_err());
+        assert!(
+            super::replace_metadata_file(&task.metadata_temporary_path, &task.metadata_path)
+                .is_err()
+        );
+        assert_eq!(fs::read(&task.destination).unwrap(), b"file");
+        assert_eq!(fs::read(&task.metadata_path).unwrap(), b"checkpoint");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_metadata_recovers_a_post_link_crash() {
+        check_published_download_recovery(true);
+    }
+
+    fn check_published_download_recovery(by_link: bool) {
+        let root = test_directory(if by_link {
+            "post-link-recovery"
+        } else {
+            "post-rename-recovery"
+        });
         if root.exists() {
             fs::remove_dir_all(&root).unwrap();
         }
@@ -2889,14 +3153,20 @@ mod tests {
             }
             write_metadata_atomic(&task, &metadata).unwrap();
         }
-        fs::rename(&task.partial_path, &task.destination).unwrap();
+        if by_link {
+            fs::hard_link(&task.partial_path, &task.destination).unwrap();
+        } else {
+            fs::rename(&task.partial_path, &task.destination).unwrap();
+        }
         let tasks = [task];
 
-        let recovered = inspect_recovered_downloads(&tasks).unwrap();
+        let mut batch = load_batch_retry(&root, &tasks).unwrap();
+        let recovered = inspect_recovered_downloads(&tasks, &batch).unwrap();
         assert_eq!(recovered, [true]);
         preflight(&root, &tasks, &recovered, false).unwrap();
-        let transfers = prepare_transfers(&tasks, &recovered, 2).unwrap();
+        let transfers = prepare_transfers(&tasks, &recovered, 2, &mut batch).unwrap();
         assert!(transfers[0].is_none());
+        assert!(!tasks[0].partial_path.exists());
         assert!(!tasks[0].metadata_path.exists());
         assert_eq!(fs::read(&tasks[0].destination).unwrap(), b"data");
         fs::remove_dir_all(root).unwrap();
@@ -2936,14 +3206,120 @@ mod tests {
             String::from_utf8(output).unwrap(),
             format!("{}\n", root.join("weights.bin").display())
         );
-        let mut entries = fs::read_dir(&root).unwrap();
-        assert!(entries.all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".xhf-")
-        }));
+        let task = local_task(&root, body.len() as u64);
+        assert!(!task.partial_path.exists());
+        assert!(!task.metadata_path.exists());
+        assert!(!task.metadata_temporary_path.exists());
+        assert!(task.lock_path.is_file());
+        drop(acquire_download_lock(&task).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn download_contention_preserves_existing_resume_state() {
+        let root = test_directory("lock-contention");
+        prepare_root(&root).unwrap();
+        let task = local_task(&root, 4);
+        let lock = acquire_download_lock(&task).unwrap();
+        let old_partial = b"prev";
+        let old_metadata = b"previous checkpoint";
+        fs::write(&task.partial_path, old_partial).unwrap();
+        fs::write(&task.metadata_path, old_metadata).unwrap();
+
+        let body = b"next".to_vec();
+        let (endpoint, stop, _, ranges, server) = start_range_server(body.clone(), None);
+        let client = HubClient::at_endpoint(&endpoint, None).unwrap();
+        let args = range_download_args(&root, 1);
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+        let result = execute(
+            &client,
+            &args,
+            &test_root(),
+            &mut output,
+            &mut progress,
+            false,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("download already in progress")
+        );
+        assert!(ranges.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&task.partial_path).unwrap(), old_partial);
+        assert_eq!(fs::read(&task.metadata_path).unwrap(), old_metadata);
+        drop(lock);
+
+        let result = execute(
+            &client,
+            &args,
+            &test_root(),
+            &mut output,
+            &mut progress,
+            false,
+        );
+        stop_range_server(&stop, server);
+        result.unwrap();
+        assert_eq!(fs::read(&task.destination).unwrap(), body);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn destination_created_during_transfer_requires_force_to_replace() {
+        struct CreateDestinationOnSync<'a>(&'a Path);
+
+        impl std::io::Write for CreateDestinationOnSync<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if String::from_utf8_lossy(bytes).contains(" syncing ") {
+                    fs::write(self.0, b"keep")?;
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = test_directory("destination-created-during-transfer");
+        let task = local_task(&root, 4);
+        let (endpoint, stop, _, ranges, server) = start_range_server(b"data".to_vec(), None);
+        let client = HubClient::at_endpoint(&endpoint, None).unwrap();
+        let mut args = range_download_args(&root, 1);
+        let mut output = Vec::new();
+        let result = execute(
+            &client,
+            &args,
+            &test_root(),
+            &mut output,
+            &mut CreateDestinationOnSync(&task.destination),
+            true,
+        );
+
+        assert!(result.unwrap_err().to_string().contains("use --force"));
+        assert!(output.is_empty());
+        assert_eq!(fs::read(&task.destination).unwrap(), b"keep");
+        assert_eq!(fs::read(&task.partial_path).unwrap(), b"data");
+        let metadata: ResumeMetadataV1 =
+            serde_json::from_slice(&fs::read(&task.metadata_path).unwrap()).unwrap();
+        assert!(super::metadata_is_complete(&metadata));
+
+        args.force = true;
+        let result = execute(
+            &client,
+            &args,
+            &test_root(),
+            &mut output,
+            &mut Vec::new(),
+            false,
+        );
+        stop_range_server(&stop, server);
+        result.unwrap();
+        assert_eq!(*ranges.lock().unwrap(), [(0, 3)]);
+        assert_eq!(fs::read(&task.destination).unwrap(), b"data");
+        assert!(!task.partial_path.exists());
+        assert!(!task.metadata_path.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3002,6 +3378,168 @@ mod tests {
         assert_eq!(fs::read(root.join("weights.bin")).unwrap(), body);
         assert!(!partial_path.exists());
         assert!(!metadata_path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_downloads_a_range_with_a_conflicting_etag_again() {
+        let body = b"abcdefghijkl";
+        let (endpoint, stop, _, requested, server) = start_range_server(body.to_vec(), None);
+        let client = HubClient::at_endpoint(&endpoint, None).unwrap();
+        let root = test_directory("conflicting-etag");
+        let args = range_download_args(&root, 1);
+        prepare_root(&root).unwrap();
+        let entries = client
+            .list_tree(&args.repo, args.repo_type, COMMIT)
+            .unwrap();
+        let tasks = prepare_tasks(&client, &args, COMMIT, &root, &[&entries[0]]).unwrap();
+        let task = &tasks[0];
+        let transfer = prepare_transfer(task, 3).unwrap();
+
+        // Each request starts before any response can set the shared ETag.
+        let ranges = [(0, 3), (4, 7), (8, 11)];
+        let mut responses = ranges.map(|(start, end)| {
+            client
+                .file_range_response(task.url.clone(), &task.remote_path, start, end, None)
+                .unwrap()
+        });
+        responses[1].headers_mut().insert(
+            reqwest::header::ETAG,
+            reqwest::header::HeaderValue::from_static("\"conflicting-etag\""),
+        );
+        for (index, (mut response, (start, end))) in responses.into_iter().zip(ranges).enumerate() {
+            let result = super::write_response_range(
+                &mut response,
+                task,
+                &transfer,
+                index,
+                start,
+                end,
+                None,
+                false,
+            );
+            if index == 1 {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("validator changed")
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+
+        let partial_before_retry = fs::read(&task.partial_path).unwrap();
+        let result = execute(
+            &client,
+            &args,
+            &test_root(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+        );
+        stop_range_server(&stop, server);
+        result.unwrap();
+        assert_eq!(
+            *requested.lock().unwrap(),
+            [(0, 3), (4, 7), (8, 11), (4, 7)]
+        );
+        assert_eq!(partial_before_retry, b"abcd\0\0\0\0ijkl");
+        assert_eq!(fs::read(&task.destination).unwrap(), body);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_retry_skips_only_the_verified_completed_file() {
+        let root = test_directory("batch-retry");
+        let run = |fail_second: bool| {
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let requests = Arc::clone(&requested);
+            let (endpoint, stop, _, server) = start_download_server_with_files(
+                move |stream, path| {
+                    let file = path.rsplit('/').next().unwrap();
+                    requests.lock().unwrap().push(file.to_owned());
+                    if fail_second && file == "b.bin" {
+                        stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    } else {
+                        stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\nConnection: close\r\n\r\ndata").unwrap();
+                    }
+                },
+            );
+            let client = HubClient::at_endpoint(&endpoint, None).unwrap();
+            let mut args = range_download_args(&root, 1);
+            args.patterns = vec!["a.bin".to_owned(), "b.bin".to_owned()];
+            let mut output = Vec::new();
+            let result = execute(
+                &client,
+                &args,
+                &test_root(),
+                &mut output,
+                &mut Vec::new(),
+                false,
+            );
+            stop_range_server(&stop, server);
+            (
+                result,
+                Arc::into_inner(requested).unwrap().into_inner().unwrap(),
+                output,
+            )
+        };
+        let (failed, requests, _) = run(true);
+        assert!(failed.unwrap_err().to_string().contains("503"));
+        assert_eq!(requests, ["a.bin", "b.bin"]);
+        let completed = root.join("a.bin");
+        assert_eq!(fs::read(&completed).unwrap(), b"data");
+        assert!(!root.join("b.bin").exists());
+
+        let record = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".xhf-batch-")
+            })
+            .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(record.path())
+            .unwrap()
+            .write_all(b"{\"index\":")
+            .unwrap();
+
+        let saved = root.join("saved-a.bin");
+        fs::rename(&completed, &saved).unwrap();
+        fs::write(&completed, b"mine").unwrap();
+        let (blocked, requests, _) = run(false);
+        assert!(blocked.unwrap_err().to_string().contains("use --force"));
+        assert!(requests.is_empty());
+        assert_eq!(fs::read(&completed).unwrap(), b"mine");
+        fs::remove_file(&completed).unwrap();
+        fs::rename(&saved, &completed).unwrap();
+
+        let (resumed, requests, output) = run(false);
+        resumed.unwrap();
+        assert_eq!(requests, ["b.bin"]);
+        assert_eq!(fs::read(&completed).unwrap(), b"data");
+        assert_eq!(fs::read(root.join("b.bin")).unwrap(), b"data");
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "{}\n{}\n",
+                completed.display(),
+                root.join("b.bin").display()
+            )
+        );
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".xhf-batch-")
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 

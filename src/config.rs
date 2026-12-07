@@ -240,34 +240,7 @@ fn write_and_sync(file: &mut File, contents: &[u8]) -> AppResult<()> {
         .map_err(|error| AppError::io("could not sync the temporary credential file", error))
 }
 
-#[cfg(unix)]
 fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
-    fs::rename(source, destination).map_err(|error| {
-        AppError::io(
-            format!(
-                "could not replace credential file {}",
-                destination.display()
-            ),
-            error,
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
-    match fs::remove_file(destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(AppError::io(
-                format!(
-                    "could not replace credential file {}",
-                    destination.display()
-                ),
-                error,
-            ));
-        }
-    }
     fs::rename(source, destination).map_err(|error| {
         AppError::io(
             format!(
@@ -391,6 +364,23 @@ mod tests {
         );
         assert!(credentials.remove_stored().unwrap());
         assert!(!credentials.remove_stored().unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_preserves_token() {
+        let root = test_directory("failed-credential-replacement");
+        let environment = EnvironmentSnapshot::new(Some(root.clone()), None, None);
+        let credentials = Credentials::from_environment(&environment);
+        credentials.store("first").unwrap();
+        credentials.store("current").unwrap();
+
+        let destination = credentials.token_path().unwrap();
+        assert!(super::replace_file(&destination.with_extension("tmp"), destination).is_err());
+        assert_eq!(
+            credentials.load().unwrap(),
+            Some(("current".to_owned(), TokenSource::File))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
